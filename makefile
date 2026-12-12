@@ -17,6 +17,8 @@ BIN   = kernel.bin
 IMAGE = mysticos2.img
 IMAGE2 = disk2.img
 IMAGE1 = apps.img
+ISO = mysticos2.iso
+ISODIR = isodir
 
 # Основная сборка: GRUB-ISO (Multiboot1) + образ данных (disk2).
 all: $(ISO) $(IMAGE2) $(IMAGE1)
@@ -272,8 +274,6 @@ $(BIN): $(ELF)
 # GRUB сам ставит фреймбуфер и грузит kernel.elf как Multiboot1.
 # ISO собирается через grub-mkrescue в WSL (там есть grub + xorriso).
 # ============================================================
-ISO = mysticos2.iso
-ISODIR = isodir
 
 # Проверка, что ELF действительно Multiboot1 (grub-file --is-x86-multiboot).
 check-multiboot: $(ELF)
