@@ -4,7 +4,7 @@
 
 #define FB_RGB(r, g, b) (((unsigned int)(r) << 16) | ((unsigned int)(g) << 8) | (unsigned int)(b))
 
-// Инициализация: читает параметры VBE, сохранённые загрузчиком (0x9000).
+// Инициализация: читает параметры framebuffer из Multiboot info (GRUB).
 // Возвращает 1, если framebuffer доступен.
 int vbe_init(void);
 

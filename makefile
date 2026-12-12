@@ -17,7 +17,8 @@ BIN   = kernel.bin
 IMAGE = mysticos2.img
 IMAGE2 = disk2.img
 
-all: $(IMAGE) $(IMAGE2)
+# Основная сборка: GRUB-ISO (Multiboot1) + образ данных (disk2).
+all: $(ISO) $(IMAGE2)
 
 $(BOOT): bootloader.asm
 	$(NASM) -f bin $< -o $@
@@ -257,13 +258,35 @@ net.o: net.c net.h virtio_net.h serial.h
 tcp.o: tcp.c tcp.h net.h serial.h
 	$(GCC) $(CFLAGS) -c $< -o $@
 
-$(ELF): entry.o switch.o kernel.o task.o paging.o paging_asm.o pmem.o mmdcm.o mmdcm_asm.o vbe.o vgadbg.o vga_text.o bmp.o gif.o vfs.o msfs.o gdt.o font.o console.o idt.o pic.o apic.o io.o cursor.o icons.o icons_gen.o ata.o fat.o kprint.o term.o exec.o msdll.o pe.o pci.o driver.o serial.o virtio.o virtio_net.o net.o tcp.o gpu.o theme.o vss.o hda.o ac97.o music.o amdgpu.o amdgpu_dcn.o tls/sha256.o tls/hmac.o tls/rand.o tls/aes.o tls/bigint.o tls/rsa.o tls/x509.o tls/ec.o tls/gcm.o tls/sha1.o tls/tls.o
-	$(LD) $(LDFLAGS) -o $@ $^
+$(ELF): linker.ld entry.o switch.o kernel.o task.o paging.o paging_asm.o pmem.o mmdcm.o mmdcm_asm.o vbe.o vgadbg.o vga_text.o bmp.o gif.o vfs.o msfs.o gdt.o font.o console.o idt.o pic.o apic.o io.o cursor.o icons.o icons_gen.o ata.o fat.o kprint.o term.o exec.o msdll.o pe.o pci.o driver.o serial.o virtio.o virtio_net.o net.o tcp.o gpu.o theme.o vss.o hda.o ac97.o music.o amdgpu.o amdgpu_dcn.o tls/sha256.o tls/hmac.o tls/rand.o tls/aes.o tls/bigint.o tls/rsa.o tls/x509.o tls/ec.o tls/gcm.o tls/sha1.o tls/tls.o
+	$(LD) $(LDFLAGS) -o $@ $(filter-out linker.ld,$^)
 
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
 	# Проверка размера ядра (stage2 грузит ровно 496 секторов).
 	@sh tools/check_size.sh $@
+
+# ============================================================
+# GRUB / Multiboot1 путь (без самодельного загрузчика).
+# GRUB сам ставит фреймбуфер и грузит kernel.elf как Multiboot1.
+# ISO собирается через grub-mkrescue в WSL (там есть grub + xorriso).
+# ============================================================
+ISO = mysticos2.iso
+ISODIR = isodir
+
+# Проверка, что ELF действительно Multiboot1 (grub-file --is-x86-multiboot).
+check-multiboot: $(ELF)
+	grub-file --is-x86-multiboot2 $(ELF) && echo "[OK] kernel.elf is Multiboot2"
+
+$(ISO): $(ELF) grub.cfg check-multiboot
+	rm -rf $(ISODIR)
+	mkdir -p $(ISODIR)/boot/grub
+	cp $(ELF) $(ISODIR)/boot/kernel.elf
+	cp grub.cfg $(ISODIR)/boot/grub/grub.cfg
+	grub-mkrescue -o $(ISO) $(ISODIR)
+	@echo "[OK] $(ISO) built (GRUB Multiboot1)"
+
+.PHONY: check-multiboot
 
 WINAPP_ELF = examples/winapp.elf
 
@@ -374,8 +397,30 @@ krun: $(BIN)
 
 .PHONY: krun
 
-run: $(IMAGE) $(IMAGE2)
+# run-legacy: СТАРЫЙ путь (самодельный bootloader+stage2, FAT-образ).
+# Оставлен для отката. Основной путь теперь — run (GRUB, ISO).
+run-legacy: $(IMAGE) $(IMAGE2)
 	qemu-system-x86_64.exe -accel whpx \
+  -drive format=raw,file=$(IMAGE),if=ide,index=0 \
+  -drive format=raw,file=$(IMAGE2),if=ide,index=1 \
+  -m 512 \
+  -device virtio-vga \
+  -netdev user,id=n0 \
+  -device virtio-net-pci,netdev=n0 \
+  -device intel-hda \
+  -device hda-duplex \
+  -display gtk \
+  -serial stdio
+
+.PHONY: run-legacy
+
+# run: ОСНОВНОЙ путь — GRUB грузит ОС с ISO. Данные — disk2.img (второй диск).
+# Если нужны программы/файлы с mysticos2.img (FAT), добавь третьим диском:
+#   -drive format=raw,file=$(IMAGE),if=ide,index=2
+run: $(ISO) $(IMAGE) $(IMAGE2)
+	qemu-system-x86_64.exe -accel whpx \
+  -boot order=d \
+  -drive file=$(ISO),format=raw,if=ide,index=2,media=cdrom,readonly=on \
   -drive format=raw,file=$(IMAGE),if=ide,index=0 \
   -drive format=raw,file=$(IMAGE2),if=ide,index=1 \
   -m 512 \
@@ -484,5 +529,7 @@ clean:
 	rm -f tls/*.o dll/*.o libc/*.o 2>/dev/null || true
 	rm -f *.msdll *.exe *.dll *.a
 	rm -f examples/*.elf disk2.img
+	rm -f $(ISO)                    # ← добавить
+	rm -rf $(ISODIR) 
 
 .PHONY: all clean

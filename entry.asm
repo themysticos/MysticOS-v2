@@ -1,27 +1,93 @@
 ; entry.asm - точка входа MysticOS 2
+; GRUB грузит нас как Multiboot1-совместимый ELF. Заголовок ниже.
 [BITS 32]
+
+; ============================================================
+; Multiboot1 header (GRUB находит по magic 0x1BADB002 в первых 8K).
+;   flags bit0 = align modules on page boundary
+;   flags bit1 = предоставить memory info (mem_*)
+;   flags bit2 = запросить video mode (framebuffer!)
+;   flags bit16 = "graphics fields valid" — с GRUB это работает.
+; GRUB выставит режим из grub.cfg (GRUB_GFXMODE/gfxpayload) и отдаст
+; framebuffer в multiboot_info.framebuffer_* (flags bit12).
+; ============================================================
+section .multiboot
+align 8
+header_start:
+    ; Multiboot2 header: magic | architecture(0=i386) | header_len | checksum
+    dd 0xE85250D6
+    dd 0                    ; architecture = i386 (protected mode)
+    dd header_end - header_start
+    dd -(0xE85250D6 + 0 + (header_end - header_start))
+    ; --- tag: information request (запросить memory map и т.п.) ---
+    align 8
+    dw 1                    ; type = information request
+    dw 0                    ; flags
+    dd 16                   ; size
+    dd 4                    ; запрос memory map (tag type 6)
+    dd 8                    ; запрос framebuffer (tag type 8)
+    ; --- tag: framebuffer (предпочтительный режим 800x600x32) ---
+    align 8
+    dw 5                    ; type = framebuffer
+    dw 0                    ; flags
+    dd 20                   ; size
+    dd 800                  ; width
+    dd 600                  ; height
+    dd 32                   ; depth
+    ; --- tag: end ---
+    align 8
+    dw 0                    ; type = end
+    dw 0                    ; flags
+    dd 8                    ; size
+header_end:
 
 section .text
 global _start
 extern kernel_main
 
+; Указатель на multiboot_info, сохранённый для vbe.c.
+; В .data (не .bss!), чтобы обнуление .bss его не затёрло.
+global g_mb_info
+section .data
+g_mb_info: dd 0
+section .text
+
 _start:
+    ; ДИАГНОСТИКА: прямой out в COM1 ('S' = дошли до _start). Без serial_init.
+    mov dx, 0x3F8
+    mov al, 'S'
+    out dx, al
+
+    cli
+    ; ГРУЗИМ СВОЮ GDT ПЕРВОЙ. GRUB отдаёт управление со СВОЕЙ GDT, и её
+    ; селектор 0x10 — не наш data-сегмент -> mov ds,0x10 ронял ядро (#GP).
+    ; Грузим нашу GDT (0x08=code,0x10=data) и перезагружаем CS far-jump'ом.
+    lgdt [gdt_desc]
+    jmp 0x08:.reload_cs
+.reload_cs:
     mov ax, 0x10
     mov ds, ax
     mov es, ax
     mov fs, ax
     mov gs, ax
     mov ss, ax
-    ; Стек ЯДРА. РАНЬШЕ 0x90000, но bss ядра кончается на ~0x1D10A0
-    ; (растёт с 0x10000 вверх) -> 0x90000 был ВНУТРИ данных: стек затирал
-    ; глобальные буферы (аудио HDA и др.) при глубоких вызовах (TLS).
-    ; Ставим 0x700000: выше bss с запасом ~5 МБ и ниже pmem (0x08000000).
+
+    mov dx, 0x3F8
+    mov al, 's'
+    out dx, al
+
+    ; Стек ЯДРА (0x700000: выше bss, ниже pmem).
     mov esp, 0x700000
+
+    mov dx, 0x3F8
+    mov al, 'e'
+    out dx, al
 
     ; Обнулить .bss. Загрузчик грузит только .text+.data (kernel.bin);
     ; .bss в файле не хранится, но ОБЯЗАНА быть нулём к моменту старта.
     ; Без этого статические буферы (включая rx_desc_buf, net-буферы)
     ; содержат мусор от BIOS/QEMU -> необъяснимые баги.
+    ; Обнулить .bss (в файле не хранится; обязана быть нулём к старту).
     extern __bss_start
     extern __bss_end
     mov edi, __bss_start
@@ -30,6 +96,15 @@ _start:
     xor eax, eax
     cld
     rep stosb
+
+    ; Сохраняем указатель MB2 info ПОСЛЕ обнуления .bss (иначе g_mb_info
+    ; в .bss затирается нулём и vbe_init видит mb==0).
+    mov [g_mb_info], ebx
+
+    ; ДИАГНОСТИКА: 'K' = вызываем kernel_main.
+    mov dx, 0x3F8
+    mov al, 'K'
+    out dx, al
 
     call kernel_main
 

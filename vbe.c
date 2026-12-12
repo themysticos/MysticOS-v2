@@ -9,10 +9,28 @@
 #include "vbe.h"
 #include "gpu.h"
 #include "vgadbg.h"
+#include "serial.h"
 
-// Параметры VBE, сохранённые загрузчиком по адресу 0x9000:
-//   0x9000: dword fb_addr | 0x9004: word pitch | 0x9006: w | 0x9008: h
-#define VBE_PARAM_ADDR 0x9000u
+// Framebuffer приходит от GRUB через Multiboot2 info struct.
+// entry.asm сохраняет указатель на неё в g_mb_info (ebx при старте).
+extern unsigned int g_mb_info;
+
+// Multiboot2 info: +0 total_size(u32), +4 reserved, +8 — первый тег.
+// Тег: +0 type(u32), +4 size(u32), дальше payload, выравнивание по 8.
+#define MB2_TAG_END           0
+#define MB2_TAG_FRAMEBUFFER   8
+// framebuffer tag payload (после 8-байт заголовка тега):
+//   +8  framebuffer_addr   (u64)
+//   +16 framebuffer_pitch  (u32)
+//   +20 framebuffer_width  (u32)
+//   +24 framebuffer_height (u32)
+//   +28 framebuffer_bpp    (u8)
+//   +29 framebuffer_type   (u8)  1 = RGB
+//   +30 reserved           (u8)
+//   +31 color_info (если type==1): red_pos,red_size,green_pos,green_size,blue_pos,blue_size
+
+static unsigned char  mb_get8 (unsigned int base, unsigned int off) { return *(volatile unsigned char*)(base + off); }
+static unsigned int   mb_get32(unsigned int base, unsigned int off) { return *(volatile unsigned int*)(base + off); }
 
 static unsigned int g_fb = 0;
 static unsigned int g_pitch = 0;
@@ -33,31 +51,69 @@ int vbe_bpp(void) { return g_lfb_bpp; }
 int vbe_active(void) { return g_active; }
 
 int vbe_init(void) {
-    volatile unsigned int* p = (volatile unsigned int*)VBE_PARAM_ADDR;
-    unsigned int fb = p[0];
-    if (fb == 0) { g_active = 0; return 0; }
+    unsigned int mb = g_mb_info;
+    if (mb == 0) { g_active = 0; return 0; }
+    // Пройти по Multiboot2-тегам, найти FRAMEBUFFER (type 8).
+    unsigned int total = mb_get32(mb, 0);
+    unsigned int tag = mb + 8;
+    unsigned int end = mb + total;
+    unsigned int fb = 0, pitch = 0, w = 0, h = 0;
+    unsigned int bpp = 0;
+    unsigned char fb_type = 0;
+    unsigned char rp=0, rs=0, gp=0, gs=0, bp=0, bs=0;
+    int found = 0;
+    while (tag + 8 <= end) {
+        unsigned int type = mb_get32(tag, 0);
+        unsigned int size = mb_get32(tag, 4);
+        if (size < 8) break;  // защита от битого тега
+        if (type == MB2_TAG_END) break;
+        if (type == MB2_TAG_FRAMEBUFFER) {
+            fb    = mb_get32(tag, 8);   // младшие 32 бита адреса (LFB < 4G)
+            pitch = mb_get32(tag, 16);
+            w     = mb_get32(tag, 20);
+            h     = mb_get32(tag, 24);
+            bpp   = mb_get8 (tag, 28);
+            fb_type = mb_get8(tag, 29);
+            if (fb_type == 1) {
+                rp = mb_get8(tag, 31); rs = mb_get8(tag, 32);
+                gp = mb_get8(tag, 33); gs = mb_get8(tag, 34);
+                bp = mb_get8(tag, 35); bs = mb_get8(tag, 36);
+            }
+            found = 1;
+            break;
+        }
+        // следующий тег: выровнять size вверх до 8
+        tag += (size + 7u) & ~7u;
+    }
+    serial_print("[vbe] mb_info="); serial_print_hex(mb);
+    serial_print(" total="); serial_print_int((int)total);
+    serial_print(" found="); serial_print_int(found);
+    serial_print(" fb="); serial_print_hex(fb);
+    serial_print(" pitch="); serial_print_int((int)pitch);
+    serial_print(" w="); serial_print_int((int)w);
+    serial_print(" h="); serial_print_int((int)h);
+    serial_print(" bpp="); serial_print_int((int)bpp);
+    serial_print(" type="); serial_print_int((int)fb_type);
+    serial_print("\n");
+    if (!found || fb == 0) { serial_print("[vbe] NO FRAMEBUFFER -> vbe_init fails\n"); g_active = 0; return 0; }
     g_fb = fb;
-    g_w = (int)(*(volatile unsigned short*)(VBE_PARAM_ADDR + 6));
-    g_h = (int)(*(volatile unsigned short*)(VBE_PARAM_ADDR + 8));
-    // BPP из 0x900A (пишет bootloader). 16/24/32.
-    unsigned int bpp = *(volatile unsigned char*)(VBE_PARAM_ADDR + 10);
-    if (bpp != 16 && bpp != 24 && bpp != 32) bpp = 24;
+    g_w = (int)w;
+    g_h = (int)h;
+    if (bpp != 16 && bpp != 24 && bpp != 32) bpp = 32;
     g_lfb_bpp = (int)bpp;
-    // PITCH из ModeInfo (BytesPerScanLine). Проверено на ноуте: 1664 — ВЕРНЫЙ.
-    // (Попытка вычислить w*bpp/8=1600 сделала хуже — значит BIOS НЕ врёт.)
-    // PITCH: из параметра (0x9004), куда stage2 пишет LinBytesPerScanLine
-    // (LFB pitch, VBE ModeInfo offset 0x32). Раньше брали banked (0x10) или
-    // вычисляли w*bpp/8 — оба давали "полоски" (pitch mismatch).
-    g_pitch = *(volatile unsigned short*)(VBE_PARAM_ADDR + 4);
+    g_pitch = pitch;
     if (g_pitch == 0) g_pitch = (unsigned int)g_w * (bpp / 8u);  // fallback
-    // МАСКИ КАНАЛОВ из ModeInfo (stage2 пишет 0x900C..0x9011).
-    // Реальный формат (565 vs 555) узнаём по маскам — как Linux vesafb.c.
-    g_red_pos   = *(volatile unsigned char*)(VBE_PARAM_ADDR + 0x0C);
-    g_red_size  = *(volatile unsigned char*)(VBE_PARAM_ADDR + 0x0D);
-    g_green_pos = *(volatile unsigned char*)(VBE_PARAM_ADDR + 0x0E);
-    g_green_size= *(volatile unsigned char*)(VBE_PARAM_ADDR + 0x0F);
-    g_blue_pos  = *(volatile unsigned char*)(VBE_PARAM_ADDR + 0x10);
-    g_blue_size = *(volatile unsigned char*)(VBE_PARAM_ADDR + 0x11);
+    // МАСКИ КАНАЛОВ из color_info (framebuffer_type==1 = RGB).
+    if (fb_type == 1) {
+        g_red_pos = rp; g_red_size = rs;
+        g_green_pos = gp; g_green_size = gs;
+        g_blue_pos = bp; g_blue_size = bs;
+    } else {
+        // fallback: стандартный BGR/XRGB — как было захардкожено раньше.
+        g_red_pos = 16; g_red_size = 8;
+        g_green_pos = 8; g_green_size = 8;
+        g_blue_pos = 0; g_blue_size = 8;
+    }
 
     // ДИАГНОСТИКА: выводим параметры VBE в VGA-текст (0xB8000), в верхнем
     // углу 0-й строки. Не зависит от serial, не трогает LFB — видно даже
@@ -84,13 +140,22 @@ static unsigned short pack16(unsigned int r, unsigned int g, unsigned int b) {
     return (unsigned short)v;
 }
 
+// Упаковать 0xRRGGBB в 32bpp ПО МАСКАМ (GRUB может дать XBGR вместо XRGB).
+static unsigned int pack32(unsigned int r, unsigned int g, unsigned int b) {
+    unsigned int v = 0;
+    if (g_red_size)   v |= ((r >> (8 - g_red_size))   & ((1u<<g_red_size)-1))   << g_red_pos;
+    if (g_green_size) v |= ((g >> (8 - g_green_size)) & ((1u<<g_green_size)-1)) << g_green_pos;
+    if (g_blue_size)  v |= ((b >> (8 - g_blue_size))  & ((1u<<g_blue_size)-1))  << g_blue_pos;
+    return v;
+}
+
 // Пиксель. Формат задаётся g_lfb_bpp (24 = BGR, 32 = XRGB8888).
 void fb_put_pixel(int x, int y, unsigned int color) {
     if (!g_active) return;
     if (x < 0 || y < 0 || x >= g_w || y >= g_h) return;
     if (g_lfb_bpp == 32) {
         unsigned int* p = (unsigned int*)(g_fb + (unsigned int)y * g_pitch + (unsigned int)x * 4u);
-        *p = color & 0x00FFFFFFu;
+        *p = pack32((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
     } else if (g_lfb_bpp == 16) {
         unsigned short* p = (unsigned short*)(g_fb + (unsigned int)y * g_pitch + (unsigned int)x * 2u);
         *p = pack16((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
@@ -511,7 +576,7 @@ void fb_flip_rect(int x, int y, int w, int h) {
             unsigned int* d32 = (unsigned int*)dst;
             for (int i = 0; i < w; i++) {
                 unsigned int b = src[0], g = src[1], r = src[2];
-                d32[i] = b | (g << 8) | (r << 16);
+                d32[i] = pack32(r, g, b);
                 src += 3;
             }
         } else if (g_lfb_bpp == 16) {
@@ -540,7 +605,7 @@ void fb_flip(void) {
             unsigned int* d32 = (unsigned int*)dst;
             for (int x = 0; x < g_w; x++) {
                 unsigned int b = src[0], g = src[1], r = src[2];
-                d32[x] = b | (g << 8) | (r << 16);
+                d32[x] = pack32(r, g, b);
                 src += 3;
             }
         } else if (g_lfb_bpp == 16) {
