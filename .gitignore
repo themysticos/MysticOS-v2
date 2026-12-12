@@ -70,3 +70,4 @@ uefi/HELLO.EFI
 uefi/_*.py
 uefi/bootx64.so
 uefi/*.old_gnuefi
+isodir/
