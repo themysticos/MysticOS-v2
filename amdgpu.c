@@ -75,6 +75,7 @@ static int amdgpu_probe(device_t* dev) {
     dprint("\n");
     dflush();
 
+    int rc = 0;
     unsigned int mmio = dev->bar[2];
     if (mmio == 0 || (mmio & 0x1)) mmio = dev->bar[5];   // не MMIO — BAR5
     if (mmio == 0 || (mmio & 0x1)) {
@@ -140,7 +141,7 @@ static int amdgpu_probe(device_t* dev) {
     // а захват вывода включается явным флагом для отладки на стенде.
     if (amdgpu_dcn_takeover_enabled()) {
         dprint("[amdgpu] starting DCN init...\n");
-        int rc = amdgpu_dcn_init(mmio);
+        rc = amdgpu_dcn_init(mmio);
         dprint("[amdgpu] DCN init rc="); dint(rc); dprint("\n");
     } else {
         dprint("[amdgpu] DCN takeover disabled (probe-only)\n");
