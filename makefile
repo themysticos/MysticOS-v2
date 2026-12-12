@@ -16,9 +16,10 @@ ELF   = kernel.elf
 BIN   = kernel.bin
 IMAGE = mysticos2.img
 IMAGE2 = disk2.img
+IMAGE1 = apps.img
 
 # Основная сборка: GRUB-ISO (Multiboot1) + образ данных (disk2).
-all: $(ISO) $(IMAGE2)
+all: $(ISO) $(IMAGE2) $(IMAGE1)
 
 $(BOOT): bootloader.asm
 	$(NASM) -f bin $< -o $@
@@ -333,6 +334,39 @@ $(IMAGE): $(BOOT) $(STAGE2) $(BIN) $(MSYS_ELFS) $(MSDLL_OUTS) pehello.exe testdl
 	dd if=$(BIN) of=$@ bs=512 seek=16 conv=notrunc 2>/dev/null
 	# Таблица разделов MBR — чтобы BIOS видел флешку загрузочной.
 	python3 tools/mbr.py $@
+	echo 'MysticOS 2 file system' > /tmp/readme.txt
+	echo 'hello world' > /tmp/hi.txt
+	# ВСЕ файлы кладём ОДНИМ вызовом fatput (--batch): образ открывается и
+	# сохраняется один раз вместо ~20. Формат spec: src=DEST[=PATH].
+	python3 tools/fatput.py $@ --batch \
+	  /tmp/readme.txt=README.TXT \
+	  /tmp/hi.txt=HI.TXT \
+	  $(WINAPP_ELF)=WINAPP.ELF \
+	  examples/about.elf=ABOUT.ELF=kernel/SYSPR \
+	  examples/files.elf=FILES.ELF=kernel/SYSPR \
+	  examples/term.elf=TERM.ELF=kernel/SYSPR \
+	  examples/wpick.elf=WPICK.ELF=kernel/SYSPR \
+	  examples/imgview.elf=IMGVIEW.ELF=kernel/SYSPR \
+	  examples/editor.elf=EDITOR.ELF=kernel/SYSPR \
+	  examples/painter.elf=PAINTER.ELF=kernel/SYSPR \
+	  examples/browser.elf=BROWSER.ELF \
+	  examples/zmejka.elf=ZMEJKA.ELF \
+	  examples/music.elf=MUSIC.ELF=kernel/SYSPR \
+	  BG.BMP=BG.BMP=kernel/BG/ \
+	  example_msgui.msdll=EXAMPLE.MSL=kernel/SYS \
+	  pehello.exe=PEHELLO.EXE \
+	  testdll.dll=TESTDLL.DLL=kernel/SYS \
+	  testexe.exe=TESTEXE.EXE \
+	  $(DOOM_ELF)=DOOM.ELF \
+	  $(DOOM_WAD)=DOOM.WAD \
+	  MEG.WAV=MEG.WAV \
+	  SINE.WAV=SINE.WAV
+
+
+$(IMAGE1): $(MSYS_ELFS) $(MSDLL_OUTS) pehello.exe testdll.dll testexe.exe $(DOOM_ELF) tools/mbr.py tools/fatput.py
+	# Один FAT16-образ: 64 зарезервированных сектора под загрузчик+ядро.
+	rm -f $@
+	mkfs.fat -C $@ -F 16 -s 4 -R 512 131072
 	echo 'MysticOS 2 file system' > /tmp/readme.txt
 	echo 'hello world' > /tmp/hi.txt
 	# ВСЕ файлы кладём ОДНИМ вызовом fatput (--batch): образ открывается и
