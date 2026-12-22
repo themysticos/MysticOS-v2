@@ -856,6 +856,36 @@ static int api_format(int drive, int fs, int version) {
     return ok;
 }
 
+// API: список дисков. Для каждого из ATA_MAX_DRIVES пишет в out (по 8 байт):
+//   [0]=present, [1]=fs_type (0=none,1=MSFS,2=FAT16/12,3=FAT32), [2..5]=sectors(u32)
+// Возвращает число присутствующих дисков.
+typedef struct { unsigned char present, fs_type; unsigned int sectors; } disk_info_t;
+static int api_disk_info(disk_info_t* out, int max) {
+    if (!out || max <= 0) return 0;
+    if (max > ATA_MAX_DRIVES) max = ATA_MAX_DRIVES;
+    int n = 0;
+    for (int d = 0; d < max; d++) {
+        out[d].present = (unsigned char)ata_present(d);
+        out[d].sectors = ata_total_sectors(d);
+        out[d].fs_type = 0;
+        if (out[d].present) {
+            // определить тип ФС на диске
+            ata_select(d); fat_use_drive(d); msfs_use_drive(d);
+            if (msfs_probe()) out[d].fs_type = 1;
+            else if (vfs_drive_has_fs(d)) {
+                // FAT32 vs FAT16/12 по BPB
+                unsigned char s[512]; ata_select(d); ata_read_sector(0, s);
+                unsigned short spf16 = s[22] | (s[23] << 8);
+                unsigned short root_ents = s[17] | (s[18] << 8);
+                out[d].fs_type = (spf16 == 0 && root_ents == 0) ? 3 : 2;
+            }
+            n++;
+        }
+    }
+    ata_select(0); fat_use_drive(0); msfs_use_drive(0);
+    return n;
+}
+
 static unsigned int api_screen_w(void) { return vbe_width(); }
 static unsigned int api_screen_h(void) { return vbe_height(); }
 
@@ -1531,6 +1561,7 @@ static int msys_dispatch(unsigned int n,
     case SYS_FS_WRITE_BIN: return vfs_write_bin((const char*)a0, (const unsigned char*)a1, a2);
     case SYS_FS_LIST:   return api_fs_list((const char*)a0, (char*)a1, (int*)a2, (unsigned int*)a3, (int)a4);
     case SYS_FORMAT:    return api_format((int)a0, (int)a1, (int)a2);
+    case SYS_DISK_INFO: return api_disk_info((disk_info_t*)a0, (int)a1);
     // ----- Файловый дескриптор (стриминг) -----
     case SYS_FILE_OPEN:   return vfs_file_open((const char*)a0);
     case SYS_FILE_READ:   return vfs_file_read((int)a0, (unsigned char*)a1, a2);
@@ -2495,7 +2526,7 @@ unsigned int pe_load_dll_by_name(const char* name) {
 
     // Собрать путь /kernel/SYS/NAME.DLL (8.3, имя в верхнем регистре).
     char path[64]; int p = 0;
-    const char* pre = "D0://kernel/SYS/";
+    const char* pre = "/kernel/SYS/";   // без префикса — vfs_resolve_drive возьмёт default-диск
     for (int i = 0; pre[i]; i++) path[p++] = pre[i];
     for (int i = 0; name[i] && p < 56; i++) {
         char c = name[i];

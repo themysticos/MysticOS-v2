@@ -123,6 +123,12 @@ static unsigned char mouse_cycle = 0;
 static unsigned char mouse_packet[3];
 static void (*g_move_hook)(int dx, int dy) = 0;
 
+// Отладка: печатаем первые N байт потока от мыши в serial.
+extern void serial_print(const char*);
+extern void serial_print_int(int);
+extern void serial_print_hex(unsigned int);
+static int g_mouse_dbg_bytes = 48;
+
 void mouse_set_move_hook(void (*hook)(int dx, int dy)) { g_move_hook = hook; }
 
 int mouse_x(void) { return m_x; }
@@ -138,16 +144,75 @@ static void mouse_write(unsigned char v) {
 }
 static unsigned char mouse_read(void) { mouse_wait_read(); return inb(PS2_DATA); }
 
+// Выбросить всё, что уже лежит в выходном буфере контроллера (остатки
+// BAT-теста, ответы GRUB и т.п.). Без этого первый же inb() в init читает
+// не тот байт, и вся дальнейшая настройка (а потом и пакеты мыши) едет.
+static void ps2_drain(void) {
+    int t = 200000;
+    while (t-- && (inb(PS2_STAT) & 0x01)) (void)inb(PS2_DATA);
+}
+
+// Прочитать один байт ответа мыши и проверить, что это ACK (0xFA).
+static int mouse_cmd_ack(unsigned char cmd) {
+    mouse_write(cmd);
+    unsigned char r = mouse_read();
+    return (r == 0xFA);
+}
+
 void mouse_init(void) {
+    // 1. На время настройки глушим оба порта и выкидываем мусор из буфера.
+    mouse_wait_write(); outb(PS2_STAT, 0xAD);   // disable keyboard port
+    mouse_wait_write(); outb(PS2_STAT, 0xA7);   // disable aux (mouse) port
+    ps2_drain();
+
+    // 2. Включаем aux-порт (0xA8) и возвращаем порт клавиатуры (0xAE),
+    //    затем разрешаем прерывания портов в command byte.
     mouse_wait_write(); outb(PS2_STAT, 0xA8);
+    mouse_wait_write(); outb(PS2_STAT, 0xAE);
     mouse_wait_write(); outb(PS2_STAT, 0x20);
     mouse_wait_read();
     unsigned char status = inb(PS2_DATA);
-    status |= 0x02; status &= ~0x20;
+    // БИТЫ КОМАНДНОГО БАЙТА (8042), не путать с масками прерываний:
+    //   0x01 = IRQ1 (клава), 0x02 = IRQ12 (мышь),
+    //   0x10 = enable keyboard clock, 0x20 = enable mouse clock.
+    // Раньше тут стояло status &= ~0x20 и я добавил &= ~0x10 -
+    // это ВЫКЛЮЧАЛО часы портов, и мышь вообще не отвечала (ACK не приходил).
+    // Нужно наоборот: выставить в 1.
+    status |= 0x03;      // разрешить оба прерывания (IRQ1 + IRQ12)
+    status |= 0x30;      // включить часы клавиатуры и мыши
     mouse_wait_write(); outb(PS2_STAT, 0x60);
     mouse_wait_write(); outb(PS2_DATA, status);
-    mouse_write(0xF6); mouse_read();
-    mouse_write(0xF4); mouse_read();
+
+    // 3. Сбрасываем мышь в СОСТОЯНИЕ ПО УМОЛЧАНИЮ (0xF6).
+    //    ЭТО КРИТИЧНО: если загрузчик (GRUB) или прошивка включили
+    //    IntelliMouse (4 байта на пакет), а мы разбираем 3-байтные пакеты,
+    //    то каждый пакет сдвигается на 1 байт: байт флагов читается как dx,
+    //    dx как dy, и т.д. Симптомы: курсор едет только в одну сторону,
+    //    при нажатии кнопки «уезжает» вбок. 0xF6 возвращает 3-байтный
+    //    протокол и дефолтный sample rate.
+    mouse_cmd_ack(0xF6);
+    // 4. Выбрасываем остатки (ACK + возможный «хвост» старого режима),
+    //    чтобы первый байт настоящего пакета был именно байтом флагов.
+    ps2_drain();
+    mouse_cycle = 0;
+
+    // 4b. Спросить Device ID (0xF2). Ответ: ACK 0xFA, затем один байт.
+    //     0x00 = обычная мышь (3 байта/пакет), 0x03 = IntelliMouse
+    //     (4 байта/пакет, с колесом), 0x04 = IntelliMouse Explorer (5 байт).
+    //     Если придёт не 0x00 — наш 3-байтный парсер гарантированно будет
+    //     «съезжать» и терять одну ось, и это надо чинить явно.
+    {
+        mouse_write(0xF2);
+        unsigned char ack = mouse_read();
+        unsigned char id  = mouse_read();
+        serial_print("[mouse] id query: ack="); serial_print_hex(ack);
+        serial_print(" id="); serial_print_hex(id);
+        serial_print("\n");
+        ps2_drain();
+    }
+
+    // 5. Включаем поток данных (0xF4).
+    mouse_cmd_ack(0xF4);
 }
 
 // Аудио-миксер (HDA). Вызывается из IRQ0, чтобы звук не зависел от
@@ -207,6 +272,12 @@ void irq_handler(registers_t* r) {
         while (inb(PS2_STAT) & 0x01) {
             if (!(inb(PS2_STAT) & 0x20)) break;   // это байт клавиатуры - оставим IRQ1
             unsigned char data = inb(PS2_DATA);
+            if (g_mouse_dbg_bytes > 0) {
+                g_mouse_dbg_bytes--;
+                serial_print("[mraw] "); serial_print_hex(data);
+                serial_print(" cyc="); serial_print_int(mouse_cycle);
+                serial_print("\n");
+            }
             if (mouse_cycle == 0) {
                 if (!(data & 0x08)) continue;
                 mouse_packet[0] = data;

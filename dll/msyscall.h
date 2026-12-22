@@ -81,6 +81,7 @@
 #define SYS_FS_WRITE  204  // (path*, content*) -> 1/0
 #define SYS_FORMAT    205  // (drive, fs, version) -> 1/0
 #define SYS_FS_WRITE_BIN 206 // (path*, buf*, len) -> записано байт (бинарный файл)
+#define SYS_DISK_INFO    207 // (disk_info_t* out, max) -> число присутствующих дисков
 // Файловый дескриптор (стриминг): open/read/seek/close/size
 #define SYS_FILE_OPEN  210  // (path*) -> fd (>=0) или -1
 #define SYS_FILE_READ  211  // (fd, buf*, n) -> число байт

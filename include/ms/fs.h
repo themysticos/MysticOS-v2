@@ -42,4 +42,11 @@ static inline int ms_format(int drive, int fs, int version) {
     return __ms_sc3(SYS_FORMAT, (unsigned int)drive, (unsigned int)fs, (unsigned int)version);
 }
 
+// Описание диска (8 байт, как в kernel.c api_disk_info).
+typedef struct { unsigned char present, fs_type; unsigned int sectors; } ms_disk_info_t;
+// Запросить список дисков. Возвращает число присутствующих.
+static inline int ms_disk_info(ms_disk_info_t* out, int max) {
+    return __ms_sc2(SYS_DISK_INFO, (unsigned int)out, (unsigned int)max);
+}
+
 #endif

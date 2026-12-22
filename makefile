@@ -279,13 +279,14 @@ $(BIN): $(ELF)
 check-multiboot: $(ELF)
 	grub-file --is-x86-multiboot2 $(ELF) && echo "[OK] kernel.elf is Multiboot2"
 
-$(ISO): $(ELF) grub.cfg check-multiboot
+$(ISO): $(ELF) grub.cfg check-multiboot $(IMAGE1)
 	rm -rf $(ISODIR)
 	mkdir -p $(ISODIR)/boot/grub
 	cp $(ELF) $(ISODIR)/boot/kernel.elf
 	cp grub.cfg $(ISODIR)/boot/grub/grub.cfg
+	cp $(IMAGE1) $(ISODIR)/boot/apps.img
 	grub-mkrescue -o $(ISO) $(ISODIR)
-	@echo "[OK] $(ISO) built (GRUB Multiboot1)"
+	@echo "[OK] $(ISO) built (GRUB Multiboot2 + apps.img module)"
 
 .PHONY: check-multiboot
 

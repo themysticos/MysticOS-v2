@@ -72,8 +72,25 @@ static void prompt(void) { prints("[/]> "); cmd_n = 0; cmd[0] = 0; }
 
 static void cmd_exec(void) {
     putc_('\n');
-    if (streq(cmd, "help")) {
-        prints("commands: help, ls, cat <f>, run <f>, ver, clear\n");
+    if (streq(cmd, "disks")) {
+        ms_disk_info_t di[4];
+        int n = ms_disk_info(di, 4);
+        if (n <= 0) { prints("no disks\n"); }
+        else {
+            for (int d = 0; d < 4; d++) {
+                if (!di[d].present) continue;
+                prints("D"); printi(d); prints(": ");
+                unsigned int sec = di[d].sectors;
+                printi((int)(sec / 2048)); prints(" MB, ");
+                if (di[d].fs_type == 1) prints("MSFS");
+                else if (di[d].fs_type == 2) prints("FAT16/12");
+                else if (di[d].fs_type == 3) prints("FAT32");
+                else prints("no FS");
+                prints("\n");
+            }
+        }
+    } else if (streq(cmd, "help")) {
+        prints("commands: help, ls, cat <f>, run <f>, disks, ver, clear\n");
         prints("  mofsf.msfs -D1   - format D1 as MSFS\n");
         prints("  mofsf.fat -16 -D1 - format D1 as FAT16\n");
     } else if (streq(cmd, "ls")) {

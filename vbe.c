@@ -32,6 +32,17 @@ extern unsigned int g_mb_info;
 static unsigned char  mb_get8 (unsigned int base, unsigned int off) { return *(volatile unsigned char*)(base + off); }
 static unsigned int   mb_get32(unsigned int base, unsigned int off) { return *(volatile unsigned int*)(base + off); }
 
+// --- RAM-диск из Multiboot2 MODULE-тега (GRUB module2) ---
+// Храним первый модуль: адрес, размер, имя-указатель.
+// Тег MODULE (type 3): +8 mod_start(u32), +12 mod_end(u32), +16 строка
+// имени модуля (ASCII, NUL-terminated, до конца тега). Выравнивание 8.
+#define MB2_TAG_MODULE        3
+static unsigned int g_mod_addr = 0;
+static unsigned int g_mod_size = 0;
+static unsigned int g_mod_cmd  = 0;   // указатель на строку имени модуля
+unsigned int vbe_mod_addr(void) { return g_mod_addr; }
+unsigned int vbe_mod_size(void) { return g_mod_size; }
+
 static unsigned int g_fb = 0;
 static unsigned int g_pitch = 0;
 static int g_w = 0, g_h = 0;
@@ -75,12 +86,26 @@ int vbe_init(void) {
             bpp   = mb_get8 (tag, 28);
             fb_type = mb_get8(tag, 29);
             if (fb_type == 1) {
-                rp = mb_get8(tag, 31); rs = mb_get8(tag, 32);
-                gp = mb_get8(tag, 33); gs = mb_get8(tag, 34);
-                bp = mb_get8(tag, 35); bs = mb_get8(tag, 36);
+                // ВАЖНО: после framebuffer_type (offset 29) идёт u16 reserved,
+                // поэтому color_info начинается со смещения 32, а не 31.
+                // Раньше читали на байт раньше -> маски каналов съезжали
+                // (red_pos=0, red_size=16, green_pos=8, ...) -> на реальном
+                // железе, где нет virtio-gpu и работает LFB-путь, вся картинка
+                // уходила в зелёный. В QEMU не видно: там рисует gpu_flush.
+                rp = mb_get8(tag, 32); rs = mb_get8(tag, 33);
+                gp = mb_get8(tag, 34); gs = mb_get8(tag, 35);
+                bp = mb_get8(tag, 36); bs = mb_get8(tag, 37);
             }
             found = 1;
-            break;
+        } else if (type == MB2_TAG_MODULE) {
+            // MODULE-тег: +8 mod_start, +12 mod_end, +16 строка имени.
+            // Берём ПЕРВЫЙ модуль (GRUB передаёт apps.img как module2).
+            if (g_mod_addr == 0) {
+                g_mod_addr = mb_get32(tag, 8);
+                unsigned int mod_end = mb_get32(tag, 12);
+                if (mod_end > g_mod_addr) g_mod_size = mod_end - g_mod_addr;
+                g_mod_cmd = tag + 16;   // имя модуля (ASCII)
+            }
         }
         // следующий тег: выровнять size вверх до 8
         tag += (size + 7u) & ~7u;
@@ -94,6 +119,8 @@ int vbe_init(void) {
     serial_print(" h="); serial_print_int((int)h);
     serial_print(" bpp="); serial_print_int((int)bpp);
     serial_print(" type="); serial_print_int((int)fb_type);
+    serial_print(" mod=" ); serial_print_hex(g_mod_addr);
+    serial_print(" modsz="); serial_print_int((int)g_mod_size);
     serial_print("\n");
     if (!found || fb == 0) { serial_print("[vbe] NO FRAMEBUFFER -> vbe_init fails\n"); g_active = 0; return 0; }
     g_fb = fb;
@@ -147,6 +174,19 @@ static unsigned int pack32(unsigned int r, unsigned int g, unsigned int b) {
     if (g_green_size) v |= ((g >> (8 - g_green_size)) & ((1u<<g_green_size)-1)) << g_green_pos;
     if (g_blue_size)  v |= ((b >> (8 - g_blue_size))  & ((1u<<g_blue_size)-1))  << g_blue_pos;
     return v;
+}
+
+// Упаковать 0xRRGGBB в 24bpp ПО МАСКАМ. В 24bpp LFB порядок байтов в
+// памяти задаётся позициями каналов: real hardware часто даёт RGB
+// (byte0=R), а не BGR как QEMU. Возвращает 3 байта через указатель.
+static void pack24(unsigned int r, unsigned int g, unsigned int b, unsigned char* out) {
+    unsigned int v = 0;
+    if (g_red_size)   v |= ((r >> (8 - g_red_size))   & ((1u<<g_red_size)-1))   << g_red_pos;
+    if (g_green_size) v |= ((g >> (8 - g_green_size)) & ((1u<<g_green_size)-1)) << g_green_pos;
+    if (g_blue_size)  v |= ((b >> (8 - g_blue_size))  & ((1u<<g_blue_size)-1))  << g_blue_pos;
+    out[0] = (unsigned char)(v & 0xFF);
+    out[1] = (unsigned char)((v >> 8) & 0xFF);
+    out[2] = (unsigned char)((v >> 16) & 0xFF);
 }
 
 // Пиксель. Формат задаётся g_lfb_bpp (24 = BGR, 32 = XRGB8888).
@@ -586,7 +626,10 @@ void fb_flip_rect(int x, int y, int w, int h) {
                 src += 3;
             }
         } else {
-            for (int i = 0; i < w; i++) { dst[0]=src[0]; dst[1]=src[1]; dst[2]=src[2]; src+=3; dst+=3; }
+            for (int i = 0; i < w; i++) {
+                pack24(src[2], src[1], src[0], dst);
+                src += 3; dst += 3;
+            }
         }
     }
 }
@@ -615,14 +658,12 @@ void fb_flip(void) {
                 src += 3;
             }
         } else {
-            unsigned int bytes = (unsigned int)g_w * 3u;
-            unsigned int dwords = bytes / 4u;
-            unsigned int tail = bytes % 4u;
-            const unsigned char* src0 = src;
-            unsigned char* dst0 = dst;
-            unsigned char* sd = (unsigned char*)src;
-            __asm__ volatile ("cld\n\trep movsl\n\t" : "+S"(sd), "+D"(dst), "+c"(dwords) :: "memory");
-            for (unsigned int i = 0; i < tail; i++) dst0[dwords * 4u + i] = src0[dwords * 4u + i];
+            // 24bpp: упаковываем по маскам каналов (real hardware = RGB,
+            // QEMU = BGR). Раньше тут был сырой memcpy -> зелёный оттенок.
+            for (int x = 0; x < g_w; x++) {
+                pack24(src[2], src[1], src[0], dst);
+                src += 3; dst += 3;
+            }
         }
     }
 }

@@ -113,6 +113,8 @@ static const fs_driver_t MSFS_DRIVER = {
 // ============================================================
 // Инициализация: определить ФС на КАЖДОМ диске
 // ============================================================
+static int g_default_drive;   // диск по умолчанию; выставлен в vfs_init
+
 void vfs_init(void) {
     g_driver_count = 0;
     vfs_register(&FAT16_DRIVER);
@@ -132,8 +134,15 @@ void vfs_init(void) {
             }
         }
     }
-    // Вернуть текущий диск 0.
-    ata_select(0); fat_use_drive(0); msfs_use_drive(0);
+    // Диск по умолчанию: первый реально доступный с распознанной ФС.
+    // Чинит запуск, когда apps.img подан через GRUB module2 (слот D3):
+    // пути без префикса "Dn:" резолвятся в D3, а не в пустой D0.
+    g_default_drive = 0;
+    for (int d = 0; d < ATA_MAX_DRIVES; d++) {
+        if (g_drive_fs[d]) { g_default_drive = d; break; }
+    }
+    // Вернуть диск по умолчанию как текущий.
+    ata_select(g_default_drive); fat_use_drive(g_default_drive); msfs_use_drive(g_default_drive);
 }
 
 // Драйвер для диска d (0/1).
@@ -148,21 +157,39 @@ int vfs_drive_has_fs(int d) {
 }
 
 fs_type_t vfs_get_type(void) {
-    const fs_driver_t* drv = drv_for(0);
-    return drv ? drv->type : FS_UNKNOWN;
+    const fs_driver_t* drv = drv_for(g_default_drive);
+    if (!drv) return FS_UNKNOWN;
+    // FAT-драйвер один на FAT12/16/32 — уточняем реальный вариант по BPB.
+    if (drv->type == FS_FAT16) {
+        unsigned char s[512];
+        ata_select(g_default_drive); fat_use_drive(g_default_drive); msfs_use_drive(g_default_drive);
+        ata_read_sector(0, s);
+        unsigned short spf16 = s[22] | (s[23] << 8);
+        unsigned short root_ents = s[17] | (s[18] << 8);
+        if (spf16 == 0 && root_ents == 0) return FS_FAT32;
+    }
+    return drv->type;
 }
 
 const char* vfs_type_name(void) {
-    const fs_driver_t* drv = drv_for(0);
-    return drv ? drv->name : "Unknown";
+    const fs_driver_t* drv = drv_for(g_default_drive);
+    if (!drv) return "Unknown";
+    if (vfs_get_type() == FS_FAT32) return "fat32";
+    return drv->name;
 }
 
 // ============================================================
 // Обёртки операций
 // ============================================================
 // Разбор префикса диска "D0:"/"D1:" и нормализация остатка.
+// Диск по умолчанию для путей без префикса "Dn:".
+// Раньше было жёстко 0 — но при загрузке apps.img через GRUB module2
+// модуль попадает в слот ATA_RAMDRIVE (3), а D0 пустой → все пути
+// /kernel/... не находились (sz=-1) и программы «не стартовали».
+// vfs_init выставляет это в первый реально доступный диск с ФС.
+
 void vfs_resolve_drive(const char* path, int* drive, char* out) {
-    int d = 0;
+    int d = g_default_drive;
     const char* p = path ? path : "";
     // Префикс диска: "D<n>:" (напр. "D0:"). Остаток — путь; допустимы
     // и "D0://foo/bar" (формат Dx://), и "D0:/foo/bar".

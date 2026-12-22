@@ -30,6 +30,16 @@ typedef struct {
     unsigned int hidden_sectors, total_sectors_32;
 } __attribute__((packed)) fat_bpb_t;
 
+// FAT32 BPB: после fat_bpb_t (36 байт) идут extended-поля.
+typedef struct {
+    unsigned int  sectors_per_fat_32;   // offset 36
+    unsigned short ext_flags;           // 40
+    unsigned short fs_version;          // 42
+    unsigned int  root_cluster;         // 44
+    unsigned short fs_info;             // 48
+    unsigned short backup_boot;         // 50
+} __attribute__((packed)) fat32_ext_t;
+
 void print_string(const char* str);
 void put_char(char c);
 void print_int(int num);
@@ -46,6 +56,10 @@ typedef struct {
     unsigned int root_entry_count, root_dir_sector, root_dir_sectors_count;
     unsigned int data_start_sector, total_clusters, sectors_per_cluster;
     int is_fat16;
+    // --- FAT32 ---
+    int is_fat32;
+    unsigned int root_cluster;      // первый кластер корневого каталога (обычно 2)
+    unsigned int fat_size_32;       // sectors_per_fat для FAT32
 } fat_geom_t;
 
 // Геометрия — per-drive (до 4 дисков ATA). Индекс 0..3.
@@ -74,14 +88,32 @@ static void fat_load_geom(void) {
     gg->root_entry_count    = bpb->root_entry_count;
     gg->sectors_per_cluster = bpb->sectors_per_cluster ? bpb->sectors_per_cluster : 1;
     unsigned int total = bpb->total_sectors_16 ? bpb->total_sectors_16 : bpb->total_sectors_32;
-    gg->root_dir_sector = gg->reserved_sectors + (gg->fat_count * gg->sectors_per_fat);
-    gg->root_dir_sectors_count = (gg->root_entry_count * 32) / SECTOR_SIZE;
-    // Сектор, с которого начинается кластер 2 (начало области данных)
-    gg->data_start_sector = gg->root_dir_sector + gg->root_dir_sectors_count;
+
+    // Детект FAT32: sectors_per_fat_16 == 0 и root_entry_count == 0.
+    // (Именно так формат отличается от FAT12/16.)
+    int fat32 = (bpb->sectors_per_fat_16 == 0 && bpb->root_entry_count == 0);
+    gg->is_fat32 = fat32;
+    if (fat32) {
+        // Расширенные поля BPB идут по offset 36, но т.к. fat_bpb_t уже
+        // содержит 36 байт (проверено packed), читаем напрямую по смещению.
+        unsigned char* raw = buf;
+        gg->fat_size_32   = *(unsigned int*)&raw[36];
+        gg->root_cluster  = *(unsigned int*)&raw[44];
+        gg->sectors_per_fat = gg->fat_size_32;
+        gg->root_dir_sector = gg->reserved_sectors + (gg->fat_count * gg->sectors_per_fat);
+        // Корень FAT32 — обычная цепочка кластеров, фиксированной области нет.
+        gg->root_dir_sectors_count = 0;
+        gg->data_start_sector = gg->root_dir_sector;
+    } else {
+        gg->root_dir_sector = gg->reserved_sectors + (gg->fat_count * gg->sectors_per_fat);
+        gg->root_dir_sectors_count = (gg->root_entry_count * 32) / SECTOR_SIZE;
+        // Сектор, с которого начинается кластер 2 (начало области данных)
+        gg->data_start_sector = gg->root_dir_sector + gg->root_dir_sectors_count;
+    }
     unsigned int ds = total - (gg->reserved_sectors +
         (gg->fat_count * gg->sectors_per_fat) + gg->root_dir_sectors_count);
     gg->total_clusters = ds / gg->sectors_per_cluster;
-    gg->is_fat16 = (gg->total_clusters >= 4085);
+    gg->is_fat16 = (!fat32 && gg->total_clusters >= 4085);
     gg->valid = 1;
 }
 
@@ -133,9 +165,48 @@ static void fat12_set(unsigned int fat_start, unsigned int fat_sectors, unsigned
 static unsigned int g_fat_cache_lba = 0xFFFFFFFFu;
 static unsigned char g_fat_cache[SECTOR_SIZE];
 
+// FAT32: прочитать 32-битную ячейку (используются младшие 28 бит).
+static unsigned int fat32_get(unsigned int fat_start, unsigned int c) {
+    unsigned int lba = fat_start + (c * 4u) / SECTOR_SIZE;
+    unsigned int off = (c * 4u) % SECTOR_SIZE;
+    unsigned char b[SECTOR_SIZE];
+    ata_read_sector(lba, b);
+    unsigned int v = *(unsigned int*)&b[off];
+    // Если ячейка пересекла границу сектора — дотянуть старшие байты.
+    if (off > SECTOR_SIZE - 4u) {
+        unsigned char b2[SECTOR_SIZE];
+        ata_read_sector(lba + 1u, b2);
+        unsigned int tail = SECTOR_SIZE - off;
+        for (unsigned int i = 0; i < 4u - tail; i++) b[i + tail] = b2[i];
+        v = *(unsigned int*)b;
+    }
+    return v & 0x0FFFFFFFu;
+}
+
+static void fat32_set(unsigned int fat_start, unsigned int c, unsigned int value) {
+    unsigned int lba = fat_start + (c * 4u) / SECTOR_SIZE;
+    unsigned int off = (c * 4u) % SECTOR_SIZE;
+    unsigned char b[SECTOR_SIZE];
+    ata_read_sector(lba, b);
+    unsigned int old = *(unsigned int*)&b[off];
+    unsigned int nv = (old & 0xF0000000u) | (value & 0x0FFFFFFFu);
+    *(unsigned int*)&b[off] = nv;
+    ata_write_sector(lba, b);
+    if (off > SECTOR_SIZE - 4u) {
+        unsigned int tail = SECTOR_SIZE - off;
+        unsigned char b2[SECTOR_SIZE];
+        ata_read_sector(lba + 1u, b2);
+        for (unsigned int i = 0; i < 4u - tail; i++) b2[i] = b[off + tail + i];
+        ata_write_sector(lba + 1u, b2);
+    }
+}
+
 static unsigned int fat_next_cluster(unsigned int cluster) {
     fat_load_geom();
     unsigned int fat_start = G->reserved_sectors;
+    if (G->is_fat32) {
+        return fat32_get(fat_start, cluster);
+    }
     if (G->is_fat16) {
         unsigned int lba = fat_start + (cluster * 2) / SECTOR_SIZE;
         unsigned int off = (cluster * 2) % SECTOR_SIZE;
@@ -151,6 +222,7 @@ static unsigned int fat_next_cluster(unsigned int cluster) {
 // Конец цепочки (EOC): FAT12 -> >=0xFF8, FAT16 -> >=0xFFF8.
 static int fat_is_eoc(unsigned int c) {
     fat_load_geom();
+    if (G->is_fat32) return (c >= 0x0FFFFFF8u);
     return G->is_fat16 ? (c >= 0xFFF8u) : (c >= 0xFF8u);
 }
 
@@ -159,10 +231,15 @@ static int fat_alloc_chain(unsigned int needed, unsigned int* chain) {
     unsigned int fat_start = G->reserved_sectors;
     unsigned int found = 0;
     unsigned int fat_bytes = G->sectors_per_fat * SECTOR_SIZE;
-    unsigned int total_entries = G->is_fat16 ? (fat_bytes / 2) : ((fat_bytes * 2) / 3);
+    unsigned int total_entries;
+    if (G->is_fat32)        total_entries = fat_bytes / 4u;
+    else if (G->is_fat16)   total_entries = fat_bytes / 2u;
+    else                    total_entries = (fat_bytes * 2u) / 3u;
     for (unsigned int c = 2; c < total_entries && found < needed; c++) {
         unsigned int val;
-        if (G->is_fat16) {
+        if (G->is_fat32) {
+            val = fat32_get(fat_start, c);
+        } else if (G->is_fat16) {
             unsigned int lba = fat_start + (c * 2) / SECTOR_SIZE;
             unsigned int off = (c * 2) % SECTOR_SIZE;
             unsigned char buf[SECTOR_SIZE];
@@ -182,9 +259,12 @@ static void fat_write_chain(unsigned int* chain, unsigned int n) {
     for (unsigned int i = 0; i < n; i++) {
         unsigned int c = chain[i];
         unsigned int next = (i + 1 < n) ? chain[i + 1] : 0xFFFF;
+        if (G->is_fat32 && i + 1 >= n) next = 0x0FFFFFFFu;
         for (unsigned int f = 0; f < G->fat_count; f++) {
             unsigned int base = fat_start + f * G->sectors_per_fat;
-            if (G->is_fat16) {
+            if (G->is_fat32) {
+                fat32_set(base, c, next);
+            } else if (G->is_fat16) {
                 unsigned int lba = base + (c * 2) / SECTOR_SIZE;
                 unsigned int off = (c * 2) % SECTOR_SIZE;
                 unsigned char buf[SECTOR_SIZE];
@@ -205,7 +285,9 @@ static void fat_free_chain(unsigned int first_cluster) {
         unsigned int next = fat_next_cluster(c);
         for (unsigned int f = 0; f < G->fat_count; f++) {
             unsigned int base = G->reserved_sectors + f * G->sectors_per_fat;
-            if (G->is_fat16) {
+            if (G->is_fat32) {
+                fat32_set(base, c, 0x00000000u);
+            } else if (G->is_fat16) {
                 unsigned int lba = base + (c * 2) / SECTOR_SIZE;
                 unsigned int off = (c * 2) % SECTOR_SIZE;
                 unsigned char buf[SECTOR_SIZE];
@@ -243,6 +325,9 @@ static int fat_dir_lookup(unsigned int dir, const unsigned char* fat_name,
                           unsigned int* out_sector, int* out_idx,
                           unsigned int* out_fc, unsigned int* out_size, unsigned char* out_attr) {
     fat_load_geom();
+    // FAT32: корень (dir==0) — это кластерная цепочка от root_cluster,
+    // поэтому разворачиваем его в обычный кластер и дальше идём общим путём.
+    if (dir == 0 && G->is_fat32) dir = G->root_cluster;
     unsigned int sector, end_sector;
     if (dir == 0) { sector = G->root_dir_sector; end_sector = sector + G->root_dir_sectors_count; }
     else { sector = G->data_start_sector + (dir - 2) * G->sectors_per_cluster; end_sector = sector + G->sectors_per_cluster; }
@@ -278,6 +363,7 @@ static int fat_dir_lookup(unsigned int dir, const unsigned char* fat_name,
 
 static int fat_dir_alloc_slot(unsigned int dir, unsigned int* out_sector, int* out_idx) {
     fat_load_geom();
+    if (dir == 0 && G->is_fat32) dir = G->root_cluster;
     unsigned int sector, end_sector;
     if (dir == 0) { sector = G->root_dir_sector; end_sector = sector + G->root_dir_sectors_count; }
     else { sector = G->data_start_sector + (dir - 2) * G->sectors_per_cluster; end_sector = sector + G->sectors_per_cluster; }
@@ -340,7 +426,7 @@ int fat_read_file_buf(const char* path, unsigned char* buf, unsigned int max) {
     unsigned char sec[SECTOR_SIZE];
     // ВАЖНО: 0xFFF - конец ТОЛЬКО для FAT12! В FAT16 конец = 0xFFF8..0xFFFF.
     // Раньше обрывались на нормальном кластере 4095 (0xFFF).
-    while (written < sz && written < max && cluster >= 2 && cluster < 0xFFF8) {
+    while (written < sz && written < max && cluster >= 2 && !fat_is_eoc(cluster)) {
         // Мультисектор: несколько секторов за одну ATA-команду.
         unsigned int base_lba = G->data_start_sector + (cluster - 2) * G->sectors_per_cluster;
         unsigned int need = sz - written;
@@ -358,7 +444,7 @@ int fat_read_file_buf(const char* path, unsigned char* buf, unsigned int max) {
             written += n;
         }
         unsigned int nxt = fat_next_cluster(cluster);
-        if (nxt < 2 || nxt >= 0xFFF8) break;   // FAT16: конец = 0xFFF8..0xFFFF
+        if (nxt < 2 || fat_is_eoc(nxt)) break;
         cluster = nxt;
     }
     return (int)written;
@@ -474,6 +560,7 @@ int fat_read_dir(int base_dir, const char* path, char* names, int* is_dir,
         dir = fc;
     }
     fat_load_geom();
+    if (dir == 0 && G->is_fat32) dir = G->root_cluster;
     int count = 0;
     unsigned int sector, end_sector;
     if (dir == 0) { sector = G->root_dir_sector; end_sector = sector + G->root_dir_sectors_count; }
@@ -525,6 +612,7 @@ void fat_list(int base_dir, const char* path) {
         dir = fc;
     }
     fat_load_geom();
+    if (dir == 0 && G->is_fat32) dir = G->root_cluster;
     print_string("Directory listing:\n------------------\n");
     int count = 0;
     unsigned int sector, end_sector;
@@ -583,7 +671,7 @@ void fat_read(int base_dir, const char* path) {
     unsigned int remaining = sz;
     unsigned int cluster = fc;
     unsigned char buf[SECTOR_SIZE];
-    while (remaining > 0 && cluster != 0 && cluster != 0xFFFF) {
+    while (remaining > 0 && cluster >= 2 && !fat_is_eoc(cluster)) {
         unsigned int base = G->data_start_sector + (cluster - 2) * G->sectors_per_cluster;
         for (unsigned int s = 0; s < G->sectors_per_cluster && remaining > 0; s++) {
             ata_read_sector(base + s, buf);
@@ -742,7 +830,7 @@ int fat_read_buf(int base_dir, const char* path, unsigned char* out, unsigned in
     unsigned int cluster = fc;
     unsigned int pos = 0;
     unsigned char buf[SECTOR_SIZE];
-    while (remaining > 0 && cluster != 0 && cluster != 0xFFFF) {
+    while (remaining > 0 && cluster >= 2 && !fat_is_eoc(cluster)) {
         unsigned int base = G->data_start_sector + (cluster - 2) * G->sectors_per_cluster;
         for (unsigned int s = 0; s < G->sectors_per_cluster && remaining > 0; s++) {
             ata_read_sector(base + s, buf);
@@ -829,13 +917,113 @@ int fat_cd(const char* path, unsigned int* out_cluster) {
 }
 
 // ============================================================
+// ФОРМАТИРОВАНИЕ FAT32
+// ============================================================
+// Пишем валидный BPB с расширенными полями, FAT (28-битные записи),
+// и корневой каталог как кластер 2. Размер диска берём из ATA.
+static int fat_format32(void) {
+    ata_select(g_fat_drive);
+    g_geom[g_fat_drive].valid = 0;
+
+    // Узнать размер диска (в секторах). ata_drive_sectors — если есть,
+    // иначе берём разумный дефолт 64 МБ.
+    unsigned int total_sectors = 131072;   // 64 МБ по умолчанию (FAT32-минимум ~33 МБ)
+    {
+        unsigned int s = ata_total_sectors(g_fat_drive);
+        if (s >= 66000) total_sectors = s;   // FAT32 требует >= ~65525 кластеров
+    }
+
+    unsigned int spc = 1;          // 1 сектор/кластер = 512 байт (много кластеров)
+    unsigned int reserved = 32;    // сектора 0..31: BPB + FSInfo + backup
+    unsigned int nfats = 2;
+
+    // Подобрать размер FAT: каждая запись 4 байта.
+    // data_sec = total - reserved - nfats*spf; clusters = data_sec/spc;
+    // нужно clusters+2 <= spf*SECTOR_SIZE/4.
+    unsigned int spf = 0;
+    for (unsigned int cand = 1; cand < 4096; cand++) {
+        unsigned int data_sec = total_sectors - (reserved + nfats * cand);
+        unsigned int clusters = data_sec / spc;
+        unsigned int cap = (cand * SECTOR_SIZE) / 4u;
+        if (clusters + 2u <= cap) { spf = cand; break; }
+    }
+    if (spf == 0) return 0;
+
+    unsigned char buf[SECTOR_SIZE];
+    for (int k = 0; k < SECTOR_SIZE; k++) buf[k] = 0;
+    fat_bpb_t* bpb = (fat_bpb_t*)buf;
+    bpb->jmp[0] = 0xEB; bpb->jmp[1] = 0x58; bpb->jmp[2] = 0x90;
+    const char* oem = "MSYS2.0 ";
+    for (int k = 0; k < 8; k++) bpb->oem_name[k] = (unsigned char)oem[k];
+    bpb->bytes_per_sector = SECTOR_SIZE;
+    bpb->sectors_per_cluster = (unsigned char)spc;
+    bpb->reserved_sectors = (unsigned short)reserved;
+    bpb->fat_count = (unsigned char)nfats;
+    bpb->root_entry_count = 0;            // FAT32: 0
+    bpb->total_sectors_16 = 0;            // FAT32: 0
+    bpb->media_descriptor = 0xF8;
+    bpb->sectors_per_fat_16 = 0;          // FAT32: 0
+    bpb->sectors_per_track = 32;
+    bpb->head_count = 64;
+    bpb->hidden_sectors = 0;
+    bpb->total_sectors_32 = total_sectors;
+    // Расширенные поля FAT32 по offset 36.
+    *(unsigned int*)&buf[36] = spf;       // sectors_per_fat_32
+    *(unsigned short*)&buf[40] = 0;       // ext_flags
+    *(unsigned short*)&buf[42] = 0;       // fs_version
+    *(unsigned int*)&buf[44] = 2;         // root_cluster = 2
+    *(unsigned short*)&buf[48] = 1;       // fs_info sector
+    *(unsigned short*)&buf[50] = 6;       // backup boot sector
+    buf[510] = 0x55; buf[511] = 0xAA;
+    ata_write_sector(0, buf);
+
+    // Копия boot-сектора в backup (сектор 6).
+    ata_write_sector(6, buf);
+
+    // FSInfo (сектор 1) — минимально валидный.
+    unsigned char fi[SECTOR_SIZE];
+    for (int k = 0; k < SECTOR_SIZE; k++) fi[k] = 0;
+    *(unsigned int*)&fi[0]  = 0x41615252u;   // lead signature
+    *(unsigned int*)&fi[484] = 0x61417272u;  // struct signature
+    *(unsigned int*)&fi[488] = 0xFFFFFFFFu;  // free count (неизвестно)
+    *(unsigned int*)&fi[492] = 0xFFFFFFFFu;  // next free
+    *(unsigned int*)&fi[508] = 0xAA550000u;  // trail signature
+    ata_write_sector(1, fi);
+
+    // FAT: entry0 = 0x0FFFFFF8, entry1 = 0x0FFFFFFF, entry2 = EOC (корень).
+    unsigned char fbuf[SECTOR_SIZE];
+    for (int k = 0; k < SECTOR_SIZE; k++) fbuf[k] = 0;
+    *(unsigned int*)&fbuf[0] = 0x0FFFFFF8u;
+    *(unsigned int*)&fbuf[4] = 0x0FFFFFFFu;
+    *(unsigned int*)&fbuf[8] = 0x0FFFFFFFu;   // cluster 2 = EOC (root)
+    unsigned int fat_start = reserved;
+    for (unsigned int f = 0; f < nfats; f++) {
+        unsigned int base = fat_start + f * spf;
+        ata_write_sector(base, fbuf);
+        unsigned char zb[SECTOR_SIZE];
+        for (int k = 0; k < SECTOR_SIZE; k++) zb[k] = 0;
+        for (unsigned int s = 1; s < spf; s++) ata_write_sector(base + s, zb);
+    }
+
+    // Корневой каталог = кластер 2 (нули).
+    unsigned int data_start = reserved + nfats * spf;
+    unsigned char eb[SECTOR_SIZE];
+    for (int k = 0; k < SECTOR_SIZE; k++) eb[k] = 0;
+    for (unsigned int s = 0; s < spc; s++) ata_write_sector(data_start + s, eb);
+
+    fat_load_geom();
+    return 1;
+}
+
+// ============================================================
 // ФОРМАТИРОВАНИЕ FAT (создание ФС с нуля)
 // ============================================================
 // Параметры по умолчанию — под наши образы (512 б/сек, 4 сект/кластер,
 // 2 FAT, 512 записей корня). total_sectors задаётся вызывающим (mofsf).
 // Сейчас поддержан только FAT16. Возвращает 1 при успехе.
 int fat_format(int version) {
-    if (version != 16) return 0;   // TODO: 12/32
+    if (version == 32) return fat_format32();
+    if (version != 16) return 0;   // FAT12 не поддержан
 
     ata_select(g_fat_drive);
 

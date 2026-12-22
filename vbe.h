@@ -15,6 +15,10 @@ unsigned int vbe_pitch(void);
 int vbe_active(void);
 int vbe_bpp(void);
 
+// RAM-диск из GRUB module2 (Multiboot2 MODULE-тег). 0, если модуля нет.
+unsigned int vbe_mod_addr(void);
+unsigned int vbe_mod_size(void);
+
 // Примитивы.
 void fb_put_pixel(int x, int y, unsigned int color);
 void fb_fill_rect(int x, int y, int w, int h, unsigned int color);
