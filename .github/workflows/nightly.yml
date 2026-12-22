@@ -72,7 +72,6 @@ jobs:
             - branch: `${{ github.ref_name }}`
             - date: `${{ steps.meta.outputs.date }}`
           files: |
-            mysticos2.img
-            disk2.img
+            mysticos2.iso
             mysticos2-nightly-${{ steps.meta.outputs.date }}.zip
           fail_on_unmatched_files: true
