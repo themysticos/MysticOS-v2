@@ -36,6 +36,5 @@ jobs:
           name: mysticos2-images
           path: |
             mysticos2.iso
-            disk2.img
           if-no-files-found: error
           retention-days: 30
