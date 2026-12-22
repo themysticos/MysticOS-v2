@@ -35,7 +35,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist
-          cp mysticos2.img disk2.img dist/
+          cp mysticos2.iso dist/
           cp CHANGELOG.md dist/ 2>/dev/null || true
           cd dist && zip -9 "../mysticos2-nightly-${{ steps.meta.outputs.date }}.zip" *
 
