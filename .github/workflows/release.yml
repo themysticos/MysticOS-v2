@@ -29,7 +29,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist
-          echo "for test run qemu-system-x86_64.exe -accel tcg  -drive format=raw,file=mysticos2.img,if=ide,index=0 -drive format=raw,file=disk2.img,if=ide,index=1 -m 512 -device virtio-vga -device intel-hda -device hda-duplex -serial stdio" > dist/README.txt 
+          echo "for test run qemu-system-x86_64.exe -accel whpx -boot order=d -drive file=mysticos2.iso,format=raw,if=ide,index=2,media=cdrom,readonly=on -m 512 -device virtio-vga -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -device intel-hda -device hda-duplex -display gtk -serial stdio" > dist/README.txt 
           cp mysticos2.iso dist/
           cd dist && zip -9 "../mysticos2-${{ github.ref_name }}.zip" *
 
